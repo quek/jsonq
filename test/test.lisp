@@ -72,7 +72,9 @@
   (fiasco:is (eql 1.5d0 (let ((*read-default-float-format* 'double-float))
                           (jsonq:read-json-from-string "1.5"))))
   (dolist (invalid '("+1" "01" "1." ".5" "-" "1e" "1/2" "1d0" "0x10" "--1"
-                     "1e99999" "1e9999999999999999999"))
+                     "1e99999" "1e9999999999999999999"
+                     ;; 全角の数字は数値にしない
+                     "１" "1２" "[1２]" "1.５" "1e５"))
     (fiasco:signals jsonq::json-reader-error
       (jsonq:read-json-from-string invalid)))
   (fiasco:signals jsonq::json-reader-error
@@ -89,7 +91,8 @@
                       (jsonq:read-json-from-string "\"\\uD83D\\uDE00\"")))
   (fiasco:is (string= "a:b,c{d}[e]#p"
                       (jsonq:read-json-from-string "\"a:b,c{d}[e]#p\"")))
-  (dolist (invalid '("\"a" "\"\\x\"" "\"\\u12\"" "\"\\uD83D\"" "\"\\uDE00\""))
+  (dolist (invalid '("\"a" "\"\\x\"" "\"\\u12\"" "\"\\uD83D\"" "\"\\uDE00\""
+                     "\"\\u３０４２\""))
     (fiasco:signals jsonq::json-reader-error
       (jsonq:read-json-from-string invalid))))
 

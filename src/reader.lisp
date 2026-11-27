@@ -13,28 +13,25 @@
 (defparameter *max-exponent* 1000
   "数値の指数部の絶対値の上限。")
 
-(define-condition json-reader-error (error)
-  ((message :initarg :message :initform "Invalid JSON!"))
-  (:report (lambda (condition stream)
-             (write-string (slot-value condition 'message) stream))))
+(define-condition json-reader-error (simple-error)
+  ())
 
 (define-condition json-invalid-token-error (json-reader-error)
   ())
 
 (defun json-error (control &rest args)
-  (error 'json-reader-error :message (apply #'format nil control args)))
+  (error 'json-reader-error :format-control control :format-arguments args))
 
-(defgeneric to-lisp (x)
-  (:method (x)
-    x))
+(defun invalid-token (token)
+  (error 'json-invalid-token-error
+         :format-control "Invalid token ~a!" :format-arguments (list token)))
 
-(declaim (inline json-whitespace-p))
-(defun json-whitespace-p (char)
-  (member char '(#\space #\tab #\lf #\cr)))
+(defun ascii-digit-p (char)
+  "0 から 9 なら真。digit-char-p は全角の数字なども数字とみなすので使わない。"
+  (char<= #\0 char #\9))
 
 (defun skip-whitespace (stream)
-  (loop for c = (peek-char nil stream nil nil)
-        while (and c (json-whitespace-p c))
+  (loop while (member (peek-char nil stream nil nil) '(#\space #\tab #\lf #\cr))
         do (read-char stream)))
 
 (defun next-char (stream)
@@ -52,13 +49,12 @@
            (read-arr stream depth))
           ((char= c #\")
            (read-str stream))
-          ((or (char= c #\-) (char<= #\0 c #\9))
+          ((or (char= c #\-) (ascii-digit-p c))
            (read-number stream))
           ((char<= #\a c #\z)
            (read-literal stream))
           (t
-           (error 'json-invalid-token-error
-                  :message (format nil "Invalid token ~a!" c))))))
+           (invalid-token c)))))
 
 (defun read-literal (stream)
   (let ((token (with-output-to-string (out)
@@ -69,8 +65,7 @@
     (cond ((string= token "true") t)
           ((string= token "false") nil)
           ((string= token "null") nil)
-          (t (error 'json-invalid-token-error
-                    :message (format nil "Invalid token ~a!" token))))))
+          (t (invalid-token token)))))
 
 (defun read-obj (stream depth)
   (when (>= depth *max-depth*)
@@ -122,9 +117,10 @@
 (defun read-hex4 (stream)
   (loop with code = 0
         repeat 4
-        do (setf code (+ (* code 16)
-                         (or (digit-char-p (next-char stream) 16)
-                             (json-error "Invalid \\u escape!"))))
+        do (let ((c (next-char stream)))
+             (setf code (+ (* code 16)
+                           (or (and (< (char-code c) 128) (digit-char-p c 16))
+                               (json-error "Invalid \\u escape!")))))
         finally (return code)))
 
 (defun read-unicode-escape (stream)
@@ -170,7 +166,7 @@
   (let ((token (with-output-to-string (out)
                  (loop for c = (peek-char nil stream nil nil)
                        for length from 0
-                       while (and c (or (digit-char-p c)
+                       while (and c (or (ascii-digit-p c)
                                         (member c '(#\- #\+ #\. #\e #\E))))
                        do (when (>= length *max-number-length*)
                             (json-error "Number is too long!"))
@@ -184,56 +180,54 @@
     (labels ((peek ()
                (when (< position length)
                  (char token position)))
+             (skip (char)
+               (when (eql (peek) char)
+                 (incf position)))
              (invalid ()
                (json-error "Invalid number ~a!" token))
+             (out-of-range ()
+               (json-error "Number ~a is out of range!" token))
              (digits ()
                ;; 数字の並びを読んで、整数値と桁数を返す。
                (let ((start position))
-                 (loop while (and (peek) (digit-char-p (peek)))
+                 (loop while (and (peek) (ascii-digit-p (peek)))
                        do (incf position))
                  (when (= start position)
                    (invalid))
                  (values (parse-integer token :start start :end position)
                          (- position start)))))
-      (let ((sign (if (eql (peek) #\-)
-                      (progn (incf position) -1)
-                      1))
-            (integer 0)
-            (fraction 0)
-            (fraction-digits 0)
-            (exponent 0)
-            (floatp nil))
-        (let ((start position))
-          (setf integer (digits))
-          (when (and (char= (char token start) #\0)
-                     (> (- position start) 1))
-            (invalid)))
-        (when (eql (peek) #\.)
-          (incf position)
-          (setf floatp t)
-          (setf (values fraction fraction-digits) (digits)))
-        (when (member (peek) '(#\e #\E))
-          (incf position)
-          (setf floatp t)
-          (let ((exponent-sign (case (peek)
-                                 (#\- (incf position) -1)
-                                 (#\+ (incf position) 1)
-                                 (t 1))))
-            (setf exponent (* exponent-sign (digits)))))
+      (let* ((sign (if (skip #\-) -1 1))
+             (start position)
+             (integer (digits))
+             (fraction 0)
+             (fraction-digits 0)
+             (exponent 0)
+             (floatp nil))
+        (when (and (char= (char token start) #\0)
+                   (> (- position start) 1))
+          (invalid))
+        (when (skip #\.)
+          (setf floatp t
+                (values fraction fraction-digits) (digits)))
+        (when (or (skip #\e) (skip #\E))
+          (setf floatp t
+                exponent (* (cond ((skip #\-) -1)
+                                  (t (skip #\+) 1))
+                            (digits))))
         (when (< position length)
           (invalid))
-        (if floatp
-            (progn
-              (when (> (abs exponent) *max-exponent*)
-                (json-error "Number ~a is out of range!" token))
-              (handler-case
-                  (coerce (* sign
-                             (+ integer (/ fraction (expt 10 fraction-digits)))
-                             (expt 10 exponent))
-                          *read-default-float-format*)
-                (error ()
-                  (json-error "Number ~a is out of range!" token))))
-            (* sign integer))))))
+        (cond ((not floatp)
+               (* sign integer))
+              ((> (abs exponent) *max-exponent*)
+               (out-of-range))
+              (t
+               (handler-case
+                   (coerce (* sign
+                              (+ integer (/ fraction (expt 10 fraction-digits)))
+                              (expt 10 exponent))
+                           *read-default-float-format*)
+                 (error ()
+                   (out-of-range)))))))))
 
 (defun read-json (stream)
   "STREAM から JSON の値を 1 つ読む。"
